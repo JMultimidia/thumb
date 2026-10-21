@@ -17,6 +17,7 @@ class Thumb
     protected static string $documentRoot = '';
     protected static ?string $defaultImageUrl = null;
     protected static int $defaultQuality = self::DEFAULT_QUALITY;
+    protected static array $allowedDirs = [];
 
     /**
      * Configure global options for the thumbnail engine.
@@ -24,6 +25,7 @@ class Thumb
      * @param array $options [
      *     'cache_dir'     => string, // Directory path where cached thumbnails will be stored
      *     'document_root' => string, // Public document root of the web application
+     *     'allowed_dirs'  => array,  // Additional allowed root directories (e.g. storage path)
      *     'default_image' => string, // Fallback image URL or path when requested image does not exist
      *     'quality'       => int,    // Output image quality from 1 to 100
      * ]
@@ -36,12 +38,39 @@ class Thumb
         if (!empty($options['document_root'])) {
             self::$documentRoot = rtrim($options['document_root'], '/\\');
         }
+        if (!empty($options['allowed_dirs']) && is_array($options['allowed_dirs'])) {
+            self::$allowedDirs = array_map(function ($d) {
+                return rtrim($d, '/\\');
+            }, $options['allowed_dirs']);
+        }
         if (!empty($options['default_image'])) {
             self::$defaultImageUrl = $options['default_image'];
         }
         if (isset($options['quality'])) {
             self::$defaultQuality = (int)$options['quality'];
         }
+    }
+
+    /**
+     * Get list of allowed root directories for security path checks.
+     */
+    public static function getAllowedRoots(): array
+    {
+        $roots = [];
+        $docRoot = self::getDocumentRoot();
+        if (!empty($docRoot)) {
+            $roots[] = $docRoot;
+            $parent = dirname($docRoot);
+            if (!empty($parent) && $parent !== $docRoot) {
+                $roots[] = $parent;
+            }
+        }
+        foreach (self::$allowedDirs as $dir) {
+            if (!empty($dir)) {
+                $roots[] = $dir;
+            }
+        }
+        return array_values(array_unique($roots));
     }
 
     /**
@@ -117,18 +146,36 @@ class Thumb
         }
 
         $real_image = realpath($image);
-        $doc_root = realpath(self::getDocumentRoot());
-
-        $normalized_real_image = str_replace('\\', '/', $real_image ?: '');
-        $normalized_doc_root = str_replace('\\', '/', $doc_root ?: '');
-
-        if (strtoupper(substr(PHP_OS, 0, 3)) === 'WIN') {
-            $normalized_real_image = strtolower($normalized_real_image);
-            $normalized_doc_root = strtolower($normalized_doc_root);
+        if ($real_image === false) {
+            header('HTTP/1.1 400 Bad Request');
+            echo 'Error: Malformed image path.';
+            exit();
         }
 
-        // Security check: ensure image stays inside the document root
-        if ($real_image === false || strpos($normalized_real_image, $normalized_doc_root) !== 0) {
+        $normalized_real_image = str_replace('\\', '/', $real_image);
+        $isWin = (strtoupper(substr(PHP_OS, 0, 3)) === 'WIN');
+        if ($isWin) {
+            $normalized_real_image = strtolower($normalized_real_image);
+        }
+
+        $isAllowed = false;
+        foreach (self::getAllowedRoots() as $allowedRoot) {
+            $real_root = realpath($allowedRoot);
+            if ($real_root) {
+                $normalized_root = str_replace('\\', '/', $real_root);
+                if ($isWin) {
+                    $normalized_root = strtolower($normalized_root);
+                }
+                $normalized_root = rtrim($normalized_root, '/');
+                if (strpos($normalized_real_image, $normalized_root . '/') === 0 || $normalized_real_image === $normalized_root) {
+                    $isAllowed = true;
+                    break;
+                }
+            }
+        }
+
+        // Security check: ensure image stays inside allowed roots
+        if (!$isAllowed) {
             header('HTTP/1.1 400 Bad Request');
             echo 'Error: Malformed image path. Image is outside document root.';
             exit();
@@ -258,7 +305,16 @@ class Thumb
     protected static function resolveImagePath(string $image, string $cacheDir): string
     {
         if (!filter_var($image, FILTER_VALIDATE_URL)) {
-            return self::getDocumentRoot() . '/' . ltrim($image, '/');
+            $cleaned = ltrim($image, '/');
+            $docPath = self::getDocumentRoot() . '/' . $cleaned;
+            if (file_exists($docPath)) {
+                return $docPath;
+            }
+            $parentPath = dirname(self::getDocumentRoot()) . '/' . $cleaned;
+            if (file_exists($parentPath)) {
+                return $parentPath;
+            }
+            return $docPath;
         }
 
         $ext = pathinfo(preg_replace('/^(s?f|ht)tps?:\/\/[^\/]+/i', '', $image), PATHINFO_EXTENSION);
