@@ -25,6 +25,9 @@ class Thumb
     /** Corte inteligente (mantém o rosto na área visível). */
     protected static bool $smartCrop = true;
 
+    /** Tempo de cache no navegador, em segundos (default: 1 ano). */
+    protected static int $cacheMaxAge = 31536000;
+
     /** Onde ancorar o corte quando não há rosto: center, top, bottom. */
     protected static string $cropFocus = 'center';
 
@@ -59,6 +62,9 @@ class Thumb
         }
         if (isset($options['quality'])) {
             self::$defaultQuality = (int)$options['quality'];
+        }
+        if (isset($options['cache_max_age'])) {
+            self::$cacheMaxAge = max(0, (int)$options['cache_max_age']);
         }
         if (array_key_exists('smart_crop', $options)) {
             self::$smartCrop = (bool)$options['smart_crop'];
@@ -232,7 +238,7 @@ class Thumb
                 self::handleBrowserCache(md5($data), gmdate('D, d M Y H:i:s', $thumbModified) . ' GMT');
                 header("Content-Type: " . $outputMime);
                 header('Content-Length: ' . strlen($data));
-                header("Cache-Control: public, max-age=31536000, immutable");
+                header(self::cacheControlHeader());
                 header('Content-Disposition: inline; filename="' . $downloadName . '"; filename*=UTF-8\'\'' . rawurlencode($downloadName));
                 echo $data;
                 exit();
@@ -308,10 +314,21 @@ class Thumb
         self::handleBrowserCache(md5($data), gmdate('D, d M Y H:i:s', filemtime($thumbPath)) . ' GMT');
         header("Content-Type: " . $outputMime);
         header('Content-Length: ' . strlen($data));
-        header("Cache-Control: public, max-age=31536000, immutable");
+        header(self::cacheControlHeader());
         header('Content-Disposition: inline; filename="' . $downloadName . '"; filename*=UTF-8\'\'' . rawurlencode($downloadName));
         echo $data;
         exit();
+    }
+
+    /**
+     * Header Cache-Control conforme cache_max_age (immutable só para 1 ano+).
+     */
+    protected static function cacheControlHeader(): string
+    {
+        $maxAge = max(0, self::$cacheMaxAge);
+        $immutable = $maxAge >= 31536000 ? ', immutable' : '';
+
+        return 'Cache-Control: public, max-age=' . $maxAge . $immutable;
     }
 
     /**

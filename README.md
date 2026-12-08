@@ -50,10 +50,19 @@ Thumb::config([
     'document_root' => __DIR__ . '/public',
     'default_image' => 'https://example.com/assets/placeholder.png',
     'quality'       => 85,     // 1 to 100
+    'cache_max_age' => 86400,  // browser cache in seconds (default: 1 year)
     'smart_crop'    => true,   // keep faces inside the crop (default: true)
     'crop_focus'    => 'center', // center|top|bottom when no face is found
 ]);
 ```
+
+### Browser cache
+
+`cache_max_age` controls the `Cache-Control` sent with each thumbnail (default:
+one year, with `immutable`). Set a shorter value (e.g. `3600`) when the same URL
+can be regenerated with different pixels — for instance after changing the crop
+algorithm or the quality — so browsers revalidate instead of keeping the old
+file. ETag and `304 Not Modified` are always honoured.
 
 ### Smart crop
 
