@@ -283,8 +283,8 @@ class Thumb
         $data = ob_get_contents();
         ob_end_clean();
 
-        imagedestroy($src);
-        imagedestroy($dst);
+        // imagedestroy() é deprecated no PHP 8.5 (e sem efeito desde o 8.0):
+        // os recursos GD são liberados sozinhos, então não há o que destruir.
 
         if ($nocache && file_exists($image)) {
             @unlink($image);
