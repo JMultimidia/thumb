@@ -13,11 +13,20 @@ class Thumb
 {
     public const DEFAULT_QUALITY = 95;
 
+    /** Versão do algoritmo de geração; mudar invalida o cache em disco. */
+    public const CACHE_VERSION = 'smart-crop-1';
+
     protected static string $cacheDir = '';
     protected static string $documentRoot = '';
     protected static ?string $defaultImageUrl = null;
     protected static int $defaultQuality = self::DEFAULT_QUALITY;
     protected static array $allowedDirs = [];
+
+    /** Corte inteligente (mantém o rosto na área visível). */
+    protected static bool $smartCrop = true;
+
+    /** Onde ancorar o corte quando não há rosto: center, top, bottom. */
+    protected static string $cropFocus = 'center';
 
     /**
      * Configure global options for the thumbnail engine.
@@ -28,6 +37,8 @@ class Thumb
      *     'allowed_dirs'  => array,  // Additional allowed root directories (e.g. storage path)
      *     'default_image' => string, // Fallback image URL or path when requested image does not exist
      *     'quality'       => int,    // Output image quality from 1 to 100
+     *     'smart_crop'    => bool,   // Keep faces inside the cropped area (default: true)
+     *     'crop_focus'    => string, // center|top|bottom when no face is found (default: center)
      * ]
      */
     public static function config(array $options): void
@@ -48,6 +59,15 @@ class Thumb
         }
         if (isset($options['quality'])) {
             self::$defaultQuality = (int)$options['quality'];
+        }
+        if (array_key_exists('smart_crop', $options)) {
+            self::$smartCrop = (bool)$options['smart_crop'];
+        }
+        if (isset($options['crop_focus'])) {
+            $focus = strtolower((string)$options['crop_focus']);
+            if (in_array($focus, ['center', 'top', 'bottom'], true)) {
+                self::$cropFocus = $focus;
+            }
         }
     }
 
@@ -198,7 +218,9 @@ class Thumb
         $imageOutputFunction = $supportsAvif ? 'imageavif' : 'imagewebp';
         $downloadName = pathinfo($image, PATHINFO_FILENAME) . $outputExt;
 
-        $thumbHash = md5($image . $w . $h . $quality . $outputExt);
+        // CACHE_VERSION entra na chave para que uma mudança na geração (ex.:
+        // novo algoritmo de corte) invalide os arquivos já cacheados.
+        $thumbHash = md5($image . $w . $h . $quality . $outputExt . self::CACHE_VERSION);
         $thumbPath = $cacheDir . $thumbHash . $outputExt;
 
         // Serve cached version if still fresh
@@ -264,16 +286,9 @@ class Thumb
             imagesavealpha($dst, true);
         }
 
-        $ratio = $originalWidth / $originalHeight;
-        if ($w / $h <= $ratio) {
-            $resizeWidth = $h * $ratio;
-            $resizeHeight = $h;
-        } else {
-            $resizeWidth = $w;
-            $resizeHeight = $w / $ratio;
-        }
+        [$srcX, $srcY, $srcW, $srcH] = self::cropRectangle($src, $originalWidth, $originalHeight, $w, $h);
 
-        imagecopyresampled($dst, $src, 0, 0, 0, 0, (int)$resizeWidth, (int)$resizeHeight, $originalWidth, $originalHeight);
+        imagecopyresampled($dst, $src, 0, 0, $srcX, $srcY, $w, $h, $srcW, $srcH);
 
         // Write output to cache file
         $imageOutputFunction($dst, $thumbPath, $quality);
@@ -297,6 +312,123 @@ class Thumb
         header('Content-Disposition: inline; filename="' . $downloadName . '"; filename*=UTF-8\'\'' . rawurlencode($downloadName));
         echo $data;
         exit();
+    }
+
+    /**
+     * Calcula o retângulo de origem que preenche o destino sem distorcer.
+     *
+     * Antes o corte era ancorado no canto superior esquerdo (a imagem era
+     * desenhada maior que o destino), o que cortava queixo/pescoço. Agora o
+     * corte é centralizado e, com smart_crop, deslocado para manter o rosto.
+     *
+     * @return array{0:int,1:int,2:int,3:int} [x, y, largura, altura] na origem
+     */
+    protected static function cropRectangle($src, int $oW, int $oH, int $dW, int $dH): array
+    {
+        if ($oW <= 0 || $oH <= 0 || $dW <= 0 || $dH <= 0) {
+            return [0, 0, max(1, $oW), max(1, $oH)];
+        }
+
+        $scale = max($dW / $oW, $dH / $oH);
+        $srcW  = (int) min($oW, max(1, (int) round($dW / $scale)));
+        $srcH  = (int) min($oH, max(1, (int) round($dH / $scale)));
+
+        $x = (int) round(($oW - $srcW) / 2);
+        $y = (int) round(($oH - $srcH) / 2);
+
+        if (self::$cropFocus === 'top') {
+            $y = 0;
+        } elseif (self::$cropFocus === 'bottom') {
+            $y = $oH - $srcH;
+        }
+
+        if (self::$smartCrop && ($focus = self::detectFocus($src, $oW, $oH)) !== null) {
+            [$fx, $fyTop, $fyBottom] = $focus;
+
+            $x = (int) round($fx * $oW - $srcW / 2);
+
+            $topPx    = $fyTop * $oH;
+            $bottomPx = $fyBottom * $oH;
+            $faceH    = max(1.0, $bottomPx - $topPx);
+
+            if ($faceH > $srcH * 0.85) {
+                $y = (int) round(($topPx + $bottomPx) / 2 - $srcH / 2);
+            } else {
+                $y = (int) round($topPx - 0.10 * $srcH);
+            }
+        }
+
+        $x = max(0, min($x, $oW - $srcW));
+        $y = max(0, min($y, $oH - $srcH));
+
+        return [$x, $y, $srcW, $srcH];
+    }
+
+    /**
+     * Procura um rosto pela cor da pele (leitura em miniatura, custo baixo).
+     *
+     * @return array{0:float,1:float,2:float}|null [x do centro, topo, base]
+     */
+    protected static function detectFocus($src, int $oW, int $oH): ?array
+    {
+        $tw = 64;
+        $th = max(1, (int) round($oH * $tw / $oW));
+
+        $small = @imagecreatetruecolor($tw, $th);
+        if (!$small) {
+            return null;
+        }
+
+        imagecopyresampled($small, $src, 0, 0, 0, 0, $tw, $th, $oW, $oH);
+
+        $sumX = 0;
+        $ys   = [];
+
+        for ($y = 0; $y < $th; $y++) {
+            for ($x = 0; $x < $tw; $x++) {
+                $rgb = imagecolorat($small, $x, $y);
+                $r = ($rgb >> 16) & 0xFF;
+                $g = ($rgb >> 8) & 0xFF;
+                $b = $rgb & 0xFF;
+
+                if (self::isSkinTone($r, $g, $b)) {
+                    $sumX += $x;
+                    $ys[] = $y;
+                }
+            }
+        }
+
+        $total = $tw * $th;
+        $n     = count($ys);
+
+        if ($n < max(6, (int) round($total * 0.002)) || $n > (int) round($total * 0.45)) {
+            return null;
+        }
+
+        sort($ys);
+
+        $fx     = ($sumX / $n) / $tw;
+        $top    = $ys[(int) floor(($n - 1) * 0.05)] / $th;
+        $bottom = $ys[(int) floor(($n - 1) * 0.80)] / $th;
+
+        return [$fx, $top, $bottom];
+    }
+
+    /**
+     * Regra clássica de tom de pele em RGB.
+     */
+    protected static function isSkinTone(int $r, int $g, int $b): bool
+    {
+        $max = max($r, $g, $b);
+        $min = min($r, $g, $b);
+
+        return $r > 95
+            && $g > 40
+            && $b > 20
+            && ($max - $min) > 15
+            && abs($r - $g) > 15
+            && $r > $g
+            && $r > $b;
     }
 
     /**

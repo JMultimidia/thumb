@@ -12,6 +12,7 @@ A lightweight, high-performance on-the-fly thumbnail generator for PHP with auto
 
 - **Next-Gen Formats:** Automatically outputs **AVIF** (with WebP fallback) for minimum payload sizes.
 - **Smart Aspect-Ratio Cropping:** Crops and resizes images to exact dimensions without distortion.
+- **Face-aware Smart Crop:** Centers the crop on the subject and keeps heads in frame (pure PHP, no OpenCV), so covers do not chop off chins.
 - **High-Performance Caching:** Saves generated images to disk and serves cached copies directly.
 - **HTTP Cache Headers:** Built-in `Cache-Control`, `ETag`, `Last-Modified`, and `304 Not Modified` browser validation.
 - **Download-Friendly:** Sends RFC 6266 `Content-Disposition` so users saving the image keep the original filename.
@@ -48,9 +49,20 @@ Thumb::config([
     'cache_dir'     => __DIR__ . '/storage/images/cache',
     'document_root' => __DIR__ . '/public',
     'default_image' => 'https://example.com/assets/placeholder.png',
-    'quality'       => 85, // 1 to 100
+    'quality'       => 85,     // 1 to 100
+    'smart_crop'    => true,   // keep faces inside the crop (default: true)
+    'crop_focus'    => 'center', // center|top|bottom when no face is found
 ]);
 ```
+
+### Smart crop
+
+When the requested box has a different aspect ratio than the source, the image
+is cropped. The crop is centered by default, and with `smart_crop` enabled the
+package looks for skin-tone regions on a 64px thumbnail and anchors the crop on
+the subject, keeping a small margin above the head so chins and necks stay in
+frame. If no face is found, `crop_focus` decides between `center`, `top` and
+`bottom`. It is pure PHP (GD only) and costs a fraction of a millisecond.
 
 ### 2. Basic Usage (Vanilla PHP / Procedural)
 
