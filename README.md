@@ -50,11 +50,30 @@ Thumb::config([
     'document_root' => __DIR__ . '/public',
     'default_image' => 'https://example.com/assets/placeholder.png',
     'quality'       => 85,     // 1 to 100
+    'avif_encoder'  => 'auto',  // auto|gd|cli|off (see AVIF below)
+    'avif_cli_path' => 'cavif', // used when the cli encoder is chosen
+    'avif_cli_speed'=> 8,       // 1 (best) .. 10 (fastest)
     'cache_max_age' => 86400,  // browser cache in seconds (default: 1 year)
     'smart_crop'    => true,   // keep faces inside the crop (default: true)
     'crop_focus'    => 'center', // center|top|bottom when no face is found
 ]);
 ```
+
+### AVIF without GD support
+
+Some PHP builds ship GD without libavif, so `imageavif()` is missing. In that case
+the package can encode AVIF through the [cavif](https://github.com/kornelski/cavif-rs)
+CLI, using `proc_open` (no shell, argument array only):
+
+```bash
+# Ubuntu/Debian x86_64
+curl -sSLo cavif.deb https://github.com/kornelski/cavif-rs/releases/download/v1.8.0/cavif_1.8.0-1_amd64.deb
+dpkg -i cavif.deb
+```
+
+`avif_encoder` accepts `auto` (GD when available, otherwise cavif),
+`gd`, `cli` (force cavif) or `off` (always WebP). If the encoder fails, the
+request still returns a WebP image, so the site never breaks.
 
 ### Browser cache
 

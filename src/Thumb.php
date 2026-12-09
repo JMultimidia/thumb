@@ -14,7 +14,7 @@ class Thumb
     public const DEFAULT_QUALITY = 95;
 
     /** Versão do algoritmo de geração; mudar invalida o cache em disco. */
-    public const CACHE_VERSION = 'smart-crop-1';
+    public const CACHE_VERSION = 'smart-crop-2';
 
     protected static string $cacheDir = '';
     protected static string $documentRoot = '';
@@ -30,6 +30,18 @@ class Thumb
 
     /** Onde ancorar o corte quando não há rosto: center, top, bottom. */
     protected static string $cropFocus = 'center';
+
+    /** Como gerar AVIF: auto (GD, senão cavif), gd, cli ou off (sempre WebP). */
+    protected static string $avifEncoder = 'auto';
+
+    /** Binário do cavif (busca no PATH quando não é caminho absoluto). */
+    protected static string $avifCliPath = 'cavif';
+
+    /** Velocidade do cavif: 1 (melhor) a 10 (mais rápida). */
+    protected static int $avifCliSpeed = 8;
+
+    /** Resultado da checagem do cavif nesta requisição. */
+    protected static ?bool $cavifDisponivel = null;
 
     /**
      * Configure global options for the thumbnail engine.
@@ -74,6 +86,19 @@ class Thumb
             if (in_array($focus, ['center', 'top', 'bottom'], true)) {
                 self::$cropFocus = $focus;
             }
+        }
+        if (isset($options['avif_encoder'])) {
+            $encoder = strtolower((string)$options['avif_encoder']);
+            if (in_array($encoder, ['auto', 'gd', 'cli', 'off'], true)) {
+                self::$avifEncoder = $encoder;
+            }
+        }
+        if (isset($options['avif_cli_path'])) {
+            self::$avifCliPath = trim((string)$options['avif_cli_path']);
+            self::$cavifDisponivel = null;
+        }
+        if (isset($options['avif_cli_speed'])) {
+            self::$avifCliSpeed = max(1, min(10, (int)$options['avif_cli_speed']));
         }
     }
 
@@ -218,10 +243,9 @@ class Thumb
         $originalHeight = $size[1];
         $mime = $size['mime'];
 
-        $supportsAvif = function_exists('imageavif');
-        $outputExt = $supportsAvif ? '.avif' : '.webp';
-        $outputMime = $supportsAvif ? 'image/avif' : 'image/webp';
-        $imageOutputFunction = $supportsAvif ? 'imageavif' : 'imagewebp';
+        $avifMode = self::resolveAvifMode();
+        $outputExt = $avifMode !== null ? '.avif' : '.webp';
+        $outputMime = $avifMode !== null ? 'image/avif' : 'image/webp';
         $downloadName = pathinfo($image, PATHINFO_FILENAME) . $outputExt;
 
         // CACHE_VERSION entra na chave para que uma mudança na geração (ex.:
@@ -296,13 +320,19 @@ class Thumb
 
         imagecopyresampled($dst, $src, 0, 0, $srcX, $srcY, $w, $h, $srcW, $srcH);
 
-        // Write output to cache file
-        $imageOutputFunction($dst, $thumbPath, $quality);
+        // Escreve no cache e devolve os bytes (AVIF via GD ou via cavif).
+        $data = self::writeThumbnail($dst, $thumbPath, $quality, $avifMode);
 
-        ob_start();
-        $imageOutputFunction($dst, null, $quality);
-        $data = ob_get_contents();
-        ob_end_clean();
+        if ($data === null) {
+            // Codificador AVIF indisponível/falhou: entrega WebP em memória,
+            // sem gravar no caminho .avif (o header acompanha o formato real).
+            $outputMime = 'image/webp';
+            $downloadName = pathinfo($image, PATHINFO_FILENAME) . '.webp';
+
+            ob_start();
+            imagewebp($dst, null, $quality);
+            $data = (string) ob_get_clean();
+        }
 
         // imagedestroy() é deprecated no PHP 8.5 (e sem efeito desde o 8.0):
         // os recursos GD são liberados sozinhos, então não há o que destruir.
@@ -311,7 +341,9 @@ class Thumb
             @unlink($image);
         }
 
-        self::handleBrowserCache(md5($data), gmdate('D, d M Y H:i:s', filemtime($thumbPath)) . ' GMT');
+        $modificado = is_file($thumbPath) ? filemtime($thumbPath) : time();
+
+        self::handleBrowserCache(md5($data), gmdate('D, d M Y H:i:s', $modificado) . ' GMT');
         header("Content-Type: " . $outputMime);
         header('Content-Length: ' . strlen($data));
         header(self::cacheControlHeader());
@@ -329,6 +361,142 @@ class Thumb
         $immutable = $maxAge >= 31536000 ? ', immutable' : '';
 
         return 'Cache-Control: public, max-age=' . $maxAge . $immutable;
+    }
+
+    /**
+     * Decide como o AVIF será gerado: gd (nativo), cli (cavif) ou null (WebP).
+     */
+    protected static function resolveAvifMode(): ?string
+    {
+        $preferencia = self::$avifEncoder;
+
+        if ($preferencia === 'off') {
+            return null;
+        }
+
+        if ($preferencia === 'gd') {
+            return \function_exists('imageavif') ? 'gd' : null;
+        }
+
+        if ($preferencia === 'auto' && \function_exists('imageavif')) {
+            return 'gd';
+        }
+
+        if (self::cavifAvailable()) {
+            return 'cli';
+        }
+
+        return \function_exists('imageavif') ? 'gd' : null;
+    }
+
+    /**
+     * Verifica uma única vez por requisição se o cavif responde.
+     */
+    protected static function cavifAvailable(): bool
+    {
+        if (self::$cavifDisponivel !== null) {
+            return self::$cavifDisponivel;
+        }
+
+        self::$cavifDisponivel = false;
+
+        if (self::$avifCliPath === '' || !\function_exists('proc_open')) {
+            return false;
+        }
+
+        $proc = @proc_open(
+            [self::$avifCliPath, '--version'],
+            [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pipes
+        );
+
+        if (!\is_resource($proc)) {
+            return false;
+        }
+
+        stream_get_contents($pipes[1]);
+        stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+
+        self::$cavifDisponivel = (0 === proc_close($proc));
+
+        return self::$cavifDisponivel;
+    }
+
+    /**
+     * Gera a miniatura no disco e devolve os bytes, ou null se falhar.
+     */
+    protected static function writeThumbnail($dst, string $thumbPath, int $quality, ?string $avifMode): ?string
+    {
+        if ($avifMode === 'cli') {
+            return self::writeAvifWithCli($dst, $thumbPath, $quality);
+        }
+
+        $function = $avifMode === 'gd' ? 'imageavif' : 'imagewebp';
+
+        if (!\function_exists($function) || !@$function($dst, $thumbPath, $quality)) {
+            return null;
+        }
+
+        ob_start();
+        $function($dst, null, $quality);
+        $data = (string) ob_get_clean();
+
+        return $data === '' ? null : $data;
+    }
+
+    /**
+     * Converte para PNG temporário e deixa o cavif gerar o AVIF.
+     */
+    protected static function writeAvifWithCli($dst, string $thumbPath, int $quality): ?string
+    {
+        if (!\function_exists('imagepng') || !\function_exists('proc_open')) {
+            return null;
+        }
+
+        $origem = $thumbPath . '.src' . bin2hex(random_bytes(4)) . '.png';
+
+        // PNG sem compressão: rápido e sem perda antes do encoder.
+        if (!@imagepng($dst, $origem, 0)) {
+            return null;
+        }
+
+        $cmd = [
+            self::$avifCliPath,
+            '--quality', (string) max(1, min(100, $quality)),
+            '--speed', (string) max(1, min(10, self::$avifCliSpeed)),
+            '--quiet',
+            '--overwrite',
+            '--output', $thumbPath,
+            $origem,
+        ];
+
+        $proc = @proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+
+        if (!\is_resource($proc)) {
+            @unlink($origem);
+            return null;
+        }
+
+        fclose($pipes[0]);
+        stream_get_contents($pipes[1]);
+        stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+
+        $code = proc_close($proc);
+
+        @unlink($origem);
+
+        if (0 !== $code || !is_file($thumbPath)) {
+            @unlink($thumbPath);
+            return null;
+        }
+
+        $data = @file_get_contents($thumbPath);
+
+        return (false === $data || '' === $data) ? null : $data;
     }
 
     /**
